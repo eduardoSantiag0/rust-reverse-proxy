@@ -1,0 +1,8 @@
+cargo test --test test1
+
+python3 scripts/grade.py
+
+docker compose up -d
+
+DELAY_B_MS=50 DELAY_C_MS=150 docker compose up -d
+

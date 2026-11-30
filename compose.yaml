@@ -1,0 +1,16 @@
+services:
+  upstream-a:
+    image: python:3.12-slim
+    command: [python, /app/server.py, --port, '9001', --id, A, --root, /storage]
+    ports: ['127.0.0.1:9001:9001']
+    volumes: ['./upstream:/app:ro', './storage:/storage']
+  upstream-b:
+    image: python:3.12-slim
+    command: [python, /app/server.py, --port, '9002', --id, B, --root, /storage, --delay-ms, '${DELAY_B_MS:-0}']
+    ports: ['127.0.0.1:9002:9002']
+    volumes: ['./upstream:/app:ro', './storage:/storage']
+  upstream-c:
+    image: python:3.12-slim
+    command: [python, /app/server.py, --port, '9003', --id, C, --root, /storage, --delay-ms, '${DELAY_C_MS:-0}']
+    ports: ['127.0.0.1:9003:9003']
+    volumes: ['./upstream:/app:ro', './storage:/storage']
