@@ -1,5 +1,4 @@
 use crate::config::Config;
-use crate::tcp::relay;
 use std::{io, net::{SocketAddr, TcpListener, TcpStream}, thread};
 use crate::tcp;
 
@@ -22,6 +21,8 @@ pub fn serve(listener: TcpListener, config: Config) -> io::Result<()> {
                     if let Err(e) = tcp::relay(client, upstream) {
                         eprintln!("Relay encerrado com erro ({}): {}", address, e);
                     }
+
+                    forward_http(client, address, &config);
                 }
                 Err(error) => {
                     eprintln!("Erro ao conectar ao upstream ({}): {}", address, error);

@@ -227,58 +227,7 @@ fn validate_host(headers: &[Header]) -> Result<(), HttpError>{
 
     Ok(())
 }
-/// Passo 2: leia apenas os cabeçalhos; mantenha o corpo no leitor original.
-pub fn read_request_head<R: BufRead>(
-    reader: &mut R,
-    limits: &Limits,
-) -> Result<RequestHead, HttpError> {
-    let mut remaining = limits.max_header_bytes;
-    let mut line_buf = Vec::new();
 
-    // 1. Request line.
-    read_http_line(
-        reader,
-        &mut line_buf,
-        &mut remaining,
-    )?;
-
-    let (method, target, version) =
-        parse_request_line(&line_buf)?;
-
-    // 2. Headers.
-    let mut headers: Vec<Header> = Vec::new();
-
-    loop {
-        read_http_line(
-            reader,
-            &mut line_buf,
-            &mut remaining,
-        )?;
-
-        if line_buf.is_empty() {
-            break;
-        }
-
-        headers.push(parse_header(&line_buf)?);
-    }
-
-    // 3. Próximas funcionalidades:
-    // host: localhost
-    // content-length: 4
-
-    validate_host(&headers)?;
-
-    let body = resolve_request_framing(&headers, limits)?;
-
-    Ok(RequestHead {
-        method,
-        target,
-        version,
-        headers,
-        body,
-    })
-
-}
 
 fn resolve_request_framing(
     headers: &[Header],
@@ -333,10 +282,132 @@ fn resolve_request_framing(
     Ok(BodyKind::Length(length))
 }
 
-/// Passo 3: o método original é necessário para decidir o framing da resposta.
-pub fn read_response_head<R: BufRead>(_reader: &mut R, _method: &str, _limits: &Limits) -> Result<ResponseHead, HttpError> {
-    todo!("Passo 3: parsing de respostas")
+
+
+/// Passo 2: leia apenas os cabeçalhos; mantenha o corpo no leitor original.
+pub fn read_request_head<R: BufRead>(
+    reader: &mut R,
+    limits: &Limits,
+) -> Result<RequestHead, HttpError> {
+    let mut remaining = limits.max_header_bytes;
+    let mut line_buf = Vec::new();
+
+    // 1. Request line.
+    read_http_line(
+        reader,
+        &mut line_buf,
+        &mut remaining,
+    )?;
+
+    let (method, target, version) =
+        parse_request_line(&line_buf)?;
+
+    // 2. Headers.
+    let mut headers: Vec<Header> = Vec::new();
+
+    loop {
+        read_http_line(
+            reader,
+            &mut line_buf,
+            &mut remaining,
+        )?;
+
+        if line_buf.is_empty() {
+            break;
+        }
+
+        headers.push(parse_header(&line_buf)?);
+    }
+
+    // 3. Próximas funcionalidades:
+    // host: localhost
+    // content-length: 4
+
+    validate_host(&headers)?;
+
+    let body = resolve_request_framing(&headers, limits)?;
+
+    Ok(RequestHead {
+        method,
+        target,
+        version,
+        headers,
+        body,
+    })
+
 }
+
+// pub version: String,
+// pub status: u16,
+// pub headers: Vec<Header>,
+// pub body: BodyKind,
+
+
+
+// Version, Status + Reason
+// Parse até o primeira quebra de linha
+
+fn parse_response_line(
+    line: &[u8],
+) -> Result<(String, String, String), HttpError> {
+    let mut parts = line.split(|&b| b == b' ');
+
+    let method = parts.next().ok_or(HttpError::Malformed)?;
+    let target = parts.next().ok_or(HttpError::Malformed)?;
+    let version = parts.next().ok_or(HttpError::Malformed)?;
+
+    if parts.next().is_some() {
+        return Err(HttpError::Malformed);
+    }
+
+    if !is_token(method) {
+        return Err(HttpError::Malformed);
+    }
+
+    if target.is_empty()
+        || !target.iter().all(|b| b.is_ascii_graphic())
+    {
+        return Err(HttpError::Malformed);
+    }
+
+    if version != b"HTTP/1.1" {
+        return Err(HttpError::Malformed);
+    }
+
+    let to_string = |bytes: &[u8]| {
+        std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|_| HttpError::Malformed)
+    };
+
+    Ok((
+        to_string(method)?,
+        to_string(target)?,
+        to_string(version)?,
+    ))
+}
+
+/// Passo 3: o método original é necessário para decidir o framing da resposta.
+pub fn read_response_head<R: BufRead>(
+    reader: &mut R,
+    method: &str,
+    limits: &Limits
+) -> Result<ResponseHead, HttpError>
+{
+    let mut remaining = limits.max_header_bytes;
+    let mut line_buf = Vec::new();
+
+    // 1. Request line.
+    read_http_line(
+        reader,
+        &mut line_buf,
+        &mut remaining,
+    )?;
+
+    todo!("Passo 3: parsing de respostas")
+
+}
+
 
 /// Passo 7: copie apenas o corpo, respeitando o limite inclusive em UntilEof.
 pub fn copy_body<R: Read, W: Write>(_reader: &mut R, _writer: &mut W, _body: BodyKind, _limits: &Limits) -> Result<u64, HttpError> {

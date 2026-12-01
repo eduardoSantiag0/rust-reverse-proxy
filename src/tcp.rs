@@ -2,6 +2,32 @@ use std::{io, thread, net::TcpStream};
 use std::io::{Read, Write};
 use std::net::Shutdown;
 
+fn transfer(
+    mut source: TcpStream,
+    mut destination: TcpStream,
+) -> io::Result<()> {
+
+    let mut buffer = [0u8; 4096];
+
+    loop {
+        let n = destination.read(&mut buffer)?;
+
+        if n == 0 {
+            break;
+        }
+
+        source.write_all(&buffer[..n])?;
+
+    }
+    source.shutdown(Shutdown::Write);
+
+    let mut response = Vec::new();
+    source.read_to_end(&mut response);
+
+    Ok::<(), io::Error>(())
+}
+
+
 /// Passo 1: transfere bytes nos dois sentidos, preservando half-close.
 pub fn relay(
     client: TcpStream,
@@ -27,28 +53,3 @@ pub fn relay(
     })
 }
 
-
-fn transfer(
-    mut source: TcpStream,
-    mut destination: TcpStream,
-) -> io::Result<()> {
-
-    let mut buffer = [0u8; 4096];
-
-    loop {
-        let n = destination.read(&mut buffer)?;
-
-        if n == 0 {
-            break;
-        }
-
-        source.write_all(&buffer[..n])?;
-
-    }
-    source.shutdown(Shutdown::Write);
-
-    let mut response = Vec::new();
-    source.read_to_end(&mut response);
-
-    Ok::<(), io::Error>(())
-}
