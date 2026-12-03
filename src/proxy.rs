@@ -1,38 +1,217 @@
-use crate::config::Config;
-use std::{io, net::{SocketAddr, TcpListener, TcpStream}, thread};
-use crate::tcp;
-
-/// Passos 1, 3–6, 8: laço de aceitação; integre os módulos conforme avançar.
-
-// Cliente -> Proxy -> Main -> proxy.serve -> Criar uma conexão -> TCP Relay vai cuidar de manter essa conexão
+use crate::{
+    config::{Config, Mode},
+    http::{self, BodyKind, Header, HttpError},
+    pool::ThreadPool,
+    tcp,
+};
+use std::{
+    io::{self, BufReader, Read, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
+    sync::Arc,
+};
 
 pub fn serve(listener: TcpListener, config: Config) -> io::Result<()> {
-    let upstream_addr = config.upstreams[0];
+    
+    let upstream = config.upstreams.first().copied().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "nenhum upstream configurado")
+    })?;
+
+    if config.workers == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "configure pelo menos um worker",
+        ));
+    }
+    let pool = ThreadPool::new(config.workers, config.queue_capacity);
+    let config = Arc::new(config);
 
     loop {
-        let (client, address) = listener.accept()?;
-        println!("Cliente conectado: {}", address);
+        let (client, address) = match listener.accept() {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
 
-        thread::spawn(move || {
-            match TcpStream::connect(upstream_addr) {
-                Ok(upstream) => {
-                    println!("Upstream conectado para {}!", address);
-
-                    if let Err(e) = tcp::relay(client, upstream) {
-                        eprintln!("Relay encerrado com erro ({}): {}", address, e);
-                    }
-
-                    forward_http(client, address, &config);
+        let config = Arc::clone(&config);
+        
+        let job = Box::new(move || {
+            let result = match config.mode {
+                Mode::Http => forward_http(client, upstream, &config),
+                Mode::Tcp => {
+                    TcpStream::connect(upstream).and_then(|server| tcp::relay(client, server))
                 }
-                Err(error) => {
-                    eprintln!("Erro ao conectar ao upstream ({}): {}", address, error);
-                }
+            };
+            if let Err(err) = result {
+                eprintln!("Erro no proxy ({address}): {err}");
             }
         });
+        drop(pool.try_execute(job));
     }
 }
-/// Passo 3: processe uma requisição HTTP, usando o endereço de upstream fornecido.
-/// Passo 6: trate falhas e timeouts. Passo 7: realize streaming.
-pub fn forward_http(_client: TcpStream, _upstream: SocketAddr, _config: &Config) -> io::Result<()> {
-    todo!("Passo 3: reverse proxy HTTP")
+
+/// Encaminha uma requisição HTTP e sua resposta em conexões de uso único.
+pub fn forward_http(
+    mut client: TcpStream,
+    upstream: SocketAddr,
+    config: &Config,
+) -> io::Result<()> {
+
+    let peer = client.peer_addr()?;
+    let mut reader = BufReader::new(client.try_clone()?);
+    let limits = &config.limits;
+
+    let mut request = match http::read_request_head(&mut reader, limits) {
+        Ok(request) => request,
+        Err(err) => {
+            let status = match err {
+                HttpError::HeaderTooLarge => "431 Request Header Fields Too Large",
+                HttpError::BodyTooLarge => "413 Content Too Large",
+                HttpError::Unsupported => "501 Not Implemented",
+                HttpError::Io(err) => return Err(err),
+                _ => "400 Bad Request",
+            };
+            return write_error(&mut client, status);
+        }
+    };
+    if request.method == "CONNECT" {
+        return write_error(&mut client, "501 Not Implemented");
+    }
+    if request
+        .headers
+        .iter()
+        .any(|header| header.name.eq_ignore_ascii_case("expect"))
+    {
+        return write_error(&mut client, "417 Expectation Failed");
+    }
+
+    prepare_headers(&mut request.headers, "HTTP/1.1", request.body, false);
+    request.headers.retain(|header| {
+        !["forwarded", "x-forwarded-for"]
+            .iter()
+            .any(|name| header.name.eq_ignore_ascii_case(name))
+    });
+    
+    if !request
+        .headers
+        .iter()
+        .any(|header| header.name.eq_ignore_ascii_case("host"))
+    {
+        append_header(&mut request.headers, "Host", upstream.to_string());
+    }
+    append_header(
+        &mut request.headers,
+        "X-Forwarded-For",
+        peer.ip().to_string(),
+    );
+
+    let mut server = match TcpStream::connect(upstream) {
+        Ok(server) => server,
+        Err(_) => return write_error(&mut client, "502 Bad Gateway"),
+    };
+    if http::write_request_head(&mut server, &request).is_err() {
+        return write_error(&mut client, "502 Bad Gateway");
+    }
+    if let BodyKind::Length(length) = request.body {
+        match io::copy(&mut reader.take(length), &mut server) {
+            Ok(copied) if copied == length => {}
+            Ok(_) => return write_error(&mut client, "400 Bad Request"),
+            Err(err) => return Err(err),
+        }
+    }
+
+    let mut server = BufReader::new(server);
+    
+    let mut response = match http::read_response_head(&mut server, &request.method, limits) {
+        Ok(response) if response.status >= 200 => response,
+        _ => return write_error(&mut client, "502 Bad Gateway"),
+    };
+
+    let preserve_length =
+        response.status == 304 || (request.method == "HEAD" && response.status != 204);
+    
+    prepare_headers(
+        &mut response.headers,
+        &response.version,
+        response.body,
+        preserve_length,
+    );
+    http::write_response_head(&mut client, &response)?;
+
+    match response.body {
+        BodyKind::None => {}
+        BodyKind::Length(length) => {
+            if io::copy(&mut server.take(length), &mut client)? != length {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+        }
+        BodyKind::UntilEof => {
+            io::copy(
+                &mut server.by_ref().take(limits.max_body_bytes),
+                &mut client,
+            )?;
+            if server.read(&mut [0])? != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "resposta excedeu o limite",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn prepare_headers(
+    headers: &mut Vec<Header>,
+    version: &str,
+    body: BodyKind,
+    preserve_length: bool,
+) {
+    let nominated: Vec<Vec<u8>> = headers
+        .iter()
+        .filter(|header| header.name.eq_ignore_ascii_case("connection"))
+        .flat_map(|header| header.value.split(|&byte| byte == b','))
+        .map(|name| http::trim_ows(name).to_ascii_lowercase())
+        .collect();
+    let hop_by_hop = [
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    ];
+    headers.retain(|header| {
+        !hop_by_hop
+            .iter()
+            .any(|name| header.name.eq_ignore_ascii_case(name))
+            && !nominated
+                .iter()
+                .any(|name| header.name.as_bytes().eq_ignore_ascii_case(name))
+            && (preserve_length || !header.name.eq_ignore_ascii_case("content-length"))
+    });
+    if let BodyKind::Length(length) = body {
+        append_header(headers, "Content-Length", length.to_string());
+    }
+    append_header(
+        headers,
+        "Via",
+        format!("{} redes-proxy", version.trim_start_matches("HTTP/")),
+    );
+    append_header(headers, "Connection", "close");
+}
+
+fn append_header(headers: &mut Vec<Header>, name: &str, value: impl Into<Vec<u8>>) {
+    headers.push(Header {
+        name: name.into(),
+        value: value.into(),
+    });
+}
+
+fn write_error(client: &mut TcpStream, status: &str) -> io::Result<()> {
+    write!(
+        client,
+        "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+    )
 }

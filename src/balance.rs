@@ -3,6 +3,16 @@ use std::{net::SocketAddr, sync::{Arc, Mutex}};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Algorithm { RoundRobin, LeastConnections }
 
+
+// LB
+    // Algoritmo
+    // Estado
+        // Cursor (ultimo usado)
+        // Upstreams
+            // address
+            // healthy
+            // active
+            // consecutive_failures 
 #[derive(Debug, Clone)]
 pub struct UpstreamState {
     pub address: SocketAddr,
@@ -12,10 +22,16 @@ pub struct UpstreamState {
 }
 
 #[derive(Debug)]
-struct State { upstreams: Vec<UpstreamState>, cursor: usize }
+struct State { 
+    upstreams: Vec<UpstreamState>, 
+    cursor: usize 
+}
 
 #[derive(Debug, Clone)]
-pub struct Balancer { algorithm: Algorithm, state: Arc<Mutex<State>> }
+pub struct Balancer { 
+    algorithm: Algorithm, 
+    state: Arc<Mutex<State>> 
+}
 
 impl Balancer {
     pub fn new(algorithm: Algorithm, addresses: Vec<SocketAddr>) -> Self {
@@ -26,7 +42,9 @@ impl Balancer {
     }
 
     /// Passo 5: seleção e reserva devem ser atômicas em relação a outras threads.
-    pub fn acquire(&self) -> Option<Lease> { todo!("Passo 5: selecionar upstream") }
+    pub fn acquire(&self) -> Option<Lease> { 
+        todo!("Passo 5: selecionar upstream") 
+    }
 
     pub fn snapshot(&self) -> Vec<UpstreamState> {
         self.state.lock().expect("balancer poisoned").upstreams.clone()
@@ -39,8 +57,16 @@ impl Balancer {
 }
 
 #[derive(Debug)]
-pub struct Lease { state: Arc<Mutex<State>>, index: usize, address: SocketAddr }
+pub struct Lease { 
+    state: Arc<Mutex<State>>, 
+    index: usize, 
+    address: SocketAddr 
+}
+
 impl Lease { pub fn address(&self) -> SocketAddr { self.address } }
 impl Drop for Lease {
-    fn drop(&mut self) { /* TODO Passo 5: liberar a reserva inclusive em caminhos de erro. */ }
+    fn drop(&mut self) { 
+        /* TODO Passo 5: liberar a reserva inclusive em caminhos de erro. */ 
+
+    }
 }
