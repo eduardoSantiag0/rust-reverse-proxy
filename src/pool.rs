@@ -1,7 +1,6 @@
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-/// Um trabalho é executável uma única vez.
 pub type Job = Box<dyn FnOnce() + Send + 'static>;
 
 pub struct ThreadPool {

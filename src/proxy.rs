@@ -111,10 +111,8 @@ pub fn forward_http(
         return write_error(&mut client, "502 Bad Gateway");
     }
     if let BodyKind::Length(length) = request.body {
-        match io::copy(&mut reader.take(length), &mut server) {
-            Ok(copied) if copied == length => {}
-            Ok(_) => return write_error(&mut client, "400 Bad Request"),
-            Err(err) => return Err(err),
+        if copy_exact(&mut reader, &mut server, length)? != length {
+            return write_error(&mut client, "400 Bad Request");
         }
     }
 
@@ -139,7 +137,7 @@ pub fn forward_http(
     match response.body {
         BodyKind::None => {}
         BodyKind::Length(length) => {
-            if io::copy(&mut server.take(length), &mut client)? != length {
+            if copy_exact(&mut server, &mut client, length)? != length {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
         }
@@ -200,6 +198,10 @@ fn prepare_headers(
         format!("{} redes-proxy", version.trim_start_matches("HTTP/")),
     );
     append_header(headers, "Connection", "close");
+}
+
+fn copy_exact(reader: &mut impl Read, writer: &mut impl Write, length: u64) -> io::Result<u64> {
+    io::copy(&mut reader.take(length), writer)
 }
 
 fn append_header(headers: &mut Vec<Header>, name: &str, value: impl Into<Vec<u8>>) {
