@@ -1,13 +1,13 @@
-use crate::{balance::Balancer, config::Config, http};
+use crate::{balance::Balancer, config::Config, http, logging::{AccessLog, write_access_log}};
 use std::{
-    io::{BufReader, Write},
+    io::{self, BufReader, Write},
     net::{SocketAddr, TcpStream},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub fn probe(address: SocketAddr, config: &Config) -> bool {
@@ -41,9 +41,24 @@ pub fn start(balancer: Balancer, config: Config, stop: Arc<AtomicBool>) -> JoinH
 
     thread::spawn(move || {
         while !stop.load(Ordering::Relaxed) {
-            for upstream in balancer.snapshot() {
+            let start = Instant::now();
+            let previous = balancer.snapshot();
+            for upstream in &previous {
                 let ok = probe(upstream.address, &config);
                 balancer.record_probe(upstream.address, ok, threshold);
+            }
+            for (before, after) in previous.iter().zip(balancer.snapshot()) {
+                if before.healthy != after.healthy {
+                    let _ = write_access_log(&mut io::stderr().lock(), &AccessLog {
+                        method: if after.healthy { "HEALTH_UP" } else { "HEALTH_DOWN" },
+                        target: "/health",
+                        upstream: Some(after.address),
+                        status: None,
+                        elapsed: start.elapsed(),
+                        bytes_sent: 0,
+                        error: if after.healthy { None } else { Some("upstream_indisponivel") },
+                    });
+                }
             }
             thread::sleep(interval);
         }

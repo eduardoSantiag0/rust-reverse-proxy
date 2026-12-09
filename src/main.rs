@@ -15,6 +15,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         _ => return Err("uso: redes-proxy tcp|http LISTEN UPSTREAM[,UPSTREAM...] | config ARQUIVO".into()),
     };
+    config.validate()?;
     let listener = TcpListener::bind(config.listen)?;
     proxy::serve(listener, config)?;
     Ok(())

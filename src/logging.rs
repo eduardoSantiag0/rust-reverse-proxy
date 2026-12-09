@@ -10,7 +10,31 @@ pub struct AccessLog<'a> {
     pub error: Option<&'a str>,
 }
 
-/// Passo 8: uma linha por evento, sem query string ou dados sensíveis.
-pub fn write_access_log<W: Write>(_out: &mut W, _event: &AccessLog<'_>) -> io::Result<()> {
-    todo!("Passo 8: logs")
+pub fn write_access_log<W: Write>(out: &mut W, event: &AccessLog<'_>) -> io::Result<()> {
+    let clean_target = event
+        .target
+        .split_once('?')
+        .map_or(event.target, |(path, _)| path);
+
+    let upstream = event
+        .upstream
+        .map_or_else(|| "-".to_string(), |addr| addr.to_string());
+
+    let status = event
+        .status
+        .map_or_else(|| "-".to_string(), |code| code.to_string());
+
+    let error = event.error.unwrap_or("-");
+
+    writeln!(
+        out,
+        "{} {} upstream={} status={} elapsed_ms={} bytes={} error={}",
+        event.method,
+        clean_target,
+        upstream,
+        status,
+        event.elapsed.as_millis(),
+        event.bytes_sent,
+        error
+    )
 }

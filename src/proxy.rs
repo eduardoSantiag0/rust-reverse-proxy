@@ -3,6 +3,7 @@ use crate::{
     config::{Config, Mode},
     health,
     http::{self, BodyKind, Header, HttpError},
+    logging::{AccessLog, write_access_log},
     pool::ThreadPool,
     tcp,
 };
@@ -10,6 +11,7 @@ use std::{
     io::{self, BufReader, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     sync::{Arc, atomic::AtomicBool},
+    time::Instant,
 };
 
 pub fn serve(listener: TcpListener, config: Config) -> io::Result<()> {
@@ -54,8 +56,17 @@ pub fn serve(listener: TcpListener, config: Config) -> io::Result<()> {
         let balancer = balancer.clone();
 
         let job = Box::new(move || {
+            let start = Instant::now();
             let Some(lease) = balancer.acquire() else {
-                eprintln!("Nenhum upstream saudável disponível para ({address})");
+                let _ = write_access_log(&mut io::stderr().lock(), &AccessLog {
+                    method: "-",
+                    target: "-",
+                    upstream: None,
+                    status: None,
+                    elapsed: start.elapsed(),
+                    bytes_sent: 0,
+                    error: Some("sem_upstream_saudavel"),
+                });
                 return;
             };
 
@@ -64,8 +75,18 @@ pub fn serve(listener: TcpListener, config: Config) -> io::Result<()> {
             let result = match config.mode {
                 Mode::Http => forward_http(client, upstream, &config),
                 Mode::Tcp => {
-                    TcpStream::connect(upstream)
-                        .and_then(|server| tcp::relay(client, server))
+                    let result = TcpStream::connect(upstream)
+                        .and_then(|server| tcp::relay(client, server));
+                    let _ = write_access_log(&mut io::stderr().lock(), &AccessLog {
+                        method: "TCP",
+                        target: "-",
+                        upstream: Some(upstream),
+                        status: None,
+                        elapsed: start.elapsed(),
+                        bytes_sent: 0,
+                        error: result.as_ref().err().map(|_| "falha_tcp"),
+                    });
+                    result
                 }
             };
 
@@ -83,6 +104,19 @@ pub fn forward_http(
     upstream: SocketAddr,
     config: &Config,
 ) -> io::Result<()> {
+    let start = Instant::now();
+    let log = |method, target, status, bytes_sent, error| {
+        let _ = write_access_log(&mut io::stderr().lock(), &AccessLog {
+            method,
+            target,
+            upstream: Some(upstream),
+            status,
+            elapsed: start.elapsed(),
+            bytes_sent,
+            error,
+        });
+    };
+
     let peer = client.peer_addr()?;
     let mut reader = BufReader::new(client.try_clone()?);
     let limits = &config.limits;
@@ -94,19 +128,41 @@ pub fn forward_http(
                 HttpError::HeaderTooLarge => "431 Request Header Fields Too Large",
                 HttpError::BodyTooLarge => "413 Content Too Large",
                 HttpError::Unsupported => "501 Not Implemented",
-                HttpError::Io(err) => return Err(err),
+                HttpError::Io(err) => {
+                    log("-", "-", None, 0, Some("falha_leitura_requisicao"));
+                    return Err(err);
+                }
                 _ => "400 Bad Request",
             };
-            return write_error(&mut client, status);
+            let result = write_error(&mut client, status);
+            log("-", "-", status[..3].parse().ok().filter(|_| result.is_ok()), 0,
+                Some(if result.is_ok() { "requisicao_rejeitada" } else { "falha_envio_resposta" }));
+            return result;
         }
     };
 
+
+    let method = request.method.as_str();
+    let target = request.target.as_str();
+    let target = if target.starts_with('/') || target == "*" {
+        target
+    } else {
+        "-"
+    };
+    let reject = |client: &mut TcpStream, status: &str, error| {
+        let result = write_error(client, status);
+        let code = status[..3].parse().ok().filter(|_| result.is_ok());
+        let error = if result.is_ok() { error } else { "falha_envio_resposta" };
+        log(method, target, code, 0, Some(error));
+        result
+    };
+
     if request.method == "CONNECT" {
-        return write_error(&mut client, "501 Not Implemented");
+        return reject(&mut client, "501 Not Implemented", "metodo_nao_suportado");
     }
 
     if has_header(&request.headers, "expect") {
-        return write_error(&mut client, "417 Expectation Failed");
+        return reject(&mut client, "417 Expectation Failed", "expect_nao_suportado");
     }
 
     prepare_headers(&mut request.headers, "HTTP/1.1", request.body, false);
@@ -124,14 +180,13 @@ pub fn forward_http(
 
     let mut server = match TcpStream::connect(upstream) {
         Ok(server) => server,
-        Err(_) => return write_error(&mut client, "502 Bad Gateway"),
+        Err(_) => return reject(&mut client, "502 Bad Gateway", "falha_comunicacao_upstream"),
     };
 
     if http::write_request_head(&mut server, &request).is_err() {
-        return write_error(&mut client, "502 Bad Gateway");
+        return reject(&mut client, "502 Bad Gateway", "falha_comunicacao_upstream");
     }
 
-    // Passo 7: streaming do corpo da requisição.
     match http::copy_body(
         &mut reader,
         &mut server,
@@ -141,19 +196,22 @@ pub fn forward_http(
         Ok(_) => {}
 
         Err(HttpError::BodyTooLarge) => {
-            return write_error(&mut client, "413 Content Too Large");
+            return reject(&mut client, "413 Content Too Large", "corpo_excede_limite");
         }
 
         Err(HttpError::Io(err))
             if err.kind() == io::ErrorKind::UnexpectedEof =>
         {
-            return write_error(&mut client, "400 Bad Request");
+            return reject(&mut client, "400 Bad Request", "corpo_invalido");
         }
 
-        Err(HttpError::Io(err)) => return Err(err),
+        Err(HttpError::Io(err)) => {
+            log(method, target, None, 0, Some("falha_transferencia_requisicao"));
+            return Err(err);
+        }
 
         Err(_) => {
-            return write_error(&mut client, "400 Bad Request");
+            return reject(&mut client, "400 Bad Request", "corpo_invalido");
         }
     }
 
@@ -165,7 +223,7 @@ pub fn forward_http(
         limits,
     ) {
         Ok(response) if response.status >= 200 => response,
-        _ => return write_error(&mut client, "502 Bad Gateway"),
+        _ => return reject(&mut client, "502 Bad Gateway", "falha_comunicacao_upstream"),
     };
 
     let preserve_length =
@@ -179,10 +237,13 @@ pub fn forward_http(
         preserve_length,
     );
 
-    http::write_response_head(&mut client, &response)?;
+    if let Err(err) = http::write_response_head(&mut client, &response) {
+        log(method, target, None, 0, Some("falha_envio_resposta"));
+        return Err(err);
+    }
 
     // Passo 7: streaming do corpo da resposta.
-    http::copy_body(
+    let result = http::copy_body(
         &mut server,
         &mut client,
         response.body,
@@ -200,9 +261,15 @@ pub fn forward_http(
             io::ErrorKind::InvalidData,
             "erro ao encaminhar corpo da resposta",
         ),
-    })?;
-
-    Ok(())
+    });
+    log(
+        method,
+        target,
+        Some(response.status),
+        result.as_ref().copied().unwrap_or(0),
+        result.as_ref().err().map(|_| "falha_transferencia_resposta"),
+    );
+    result.map(|_| ())
 }
 
 fn prepare_headers(
