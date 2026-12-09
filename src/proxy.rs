@@ -9,6 +9,7 @@ use std::{
     net::{SocketAddr, TcpListener, TcpStream},
     sync::Arc,
 };
+use crate::balance::Balancer;
 
 pub fn serve(listener: TcpListener, config: Config) -> io::Result<()> {
     
@@ -24,6 +25,8 @@ pub fn serve(listener: TcpListener, config: Config) -> io::Result<()> {
     }
     let pool = ThreadPool::new(config.workers, config.queue_capacity);
     let config = Arc::new(config);
+    let balancer = Arc::new(Balancer::new(config.algorithm, config.upstreams.clone()));
+
 
     loop {
         let (client, address) = match listener.accept() {
@@ -32,8 +35,18 @@ pub fn serve(listener: TcpListener, config: Config) -> io::Result<()> {
         };
 
         let config = Arc::clone(&config);
-        
+        let balancer = Arc::clone(&balancer);
+
+
         let job = Box::new(move || {
+
+            let Some(lease) = balancer.acquire() else {
+                eprintln!("Nenhum upstream saudável disponível para ({address})");
+                return;
+            };
+
+            let upstream = lease.address();
+
             let result = match config.mode {
                 Mode::Http => forward_http(client, upstream, &config),
                 Mode::Tcp => {
@@ -75,28 +88,15 @@ pub fn forward_http(
     if request.method == "CONNECT" {
         return write_error(&mut client, "501 Not Implemented");
     }
-    if request
-        .headers
-        .iter()
-        .any(|header| header.name.eq_ignore_ascii_case("expect"))
-    {
+    if has_header(&request.headers, "expect") {
         return write_error(&mut client, "417 Expectation Failed");
     }
 
     prepare_headers(&mut request.headers, "HTTP/1.1", request.body, false);
-    request.headers.retain(|header| {
-        !["forwarded", "x-forwarded-for"]
-            .iter()
-            .any(|name| header.name.eq_ignore_ascii_case(name))
-    });
-    
-    if !request
+    // Host já foi validado (presente e único) por read_request_head.
+    request
         .headers
-        .iter()
-        .any(|header| header.name.eq_ignore_ascii_case("host"))
-    {
-        append_header(&mut request.headers, "Host", upstream.to_string());
-    }
+        .retain(|header| !has_name(header, "forwarded") && !has_name(header, "x-forwarded-for"));
     append_header(
         &mut request.headers,
         "X-Forwarded-For",
@@ -202,6 +202,14 @@ fn prepare_headers(
 
 fn copy_exact(reader: &mut impl Read, writer: &mut impl Write, length: u64) -> io::Result<u64> {
     io::copy(&mut reader.take(length), writer)
+}
+
+fn has_name(header: &Header, name: &str) -> bool {
+    header.name.eq_ignore_ascii_case(name)
+}
+
+fn has_header(headers: &[Header], name: &str) -> bool {
+    headers.iter().any(|header| has_name(header, name))
 }
 
 fn append_header(headers: &mut Vec<Header>, name: &str, value: impl Into<Vec<u8>>) {

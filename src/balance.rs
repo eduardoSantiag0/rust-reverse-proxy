@@ -3,6 +3,51 @@ use std::{net::SocketAddr, sync::{Arc, Mutex}};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Algorithm { RoundRobin, LeastConnections }
 
+impl Algorithm {
+
+    fn select(&self, state: &mut State) -> Option<usize> {
+        let len = state.upstreams.len();
+        if len == 0 {
+            return None;
+        }
+
+        match self {
+            Algorithm::RoundRobin => {
+                for i in 0..len {
+                    let index = (state.cursor + i) % len;
+                    if state.upstreams[index].healthy {
+                        state.cursor = (index + 1) % len;
+                        return Some(index);
+                    }
+                }
+                None
+            }
+            Algorithm::LeastConnections => {
+                let mut best: Option<usize> = None;
+
+                for i in 0..len {
+                    let index = (state.cursor + i) % len;
+                    if !state.upstreams[index].healthy {
+                        continue;
+                    }
+                    best = match best {
+                        None => Some(index),
+                        Some(current) if state.upstreams[index].active < state.upstreams[current].active => {
+                            Some(index)
+                        }
+                        Some(current) => Some(current),
+                    };
+                }
+
+                if let Some(index) = best {
+                    state.cursor = (index + 1) % len;
+                }
+
+                best
+            }
+        }
+    }
+}
 
 // LB
     // Algoritmo
@@ -12,7 +57,8 @@ pub enum Algorithm { RoundRobin, LeastConnections }
             // address
             // healthy
             // active
-            // consecutive_failures 
+            // consecutive_failures
+
 #[derive(Debug, Clone)]
 pub struct UpstreamState {
     pub address: SocketAddr,
@@ -41,9 +87,19 @@ impl Balancer {
         Self { algorithm, state: Arc::new(Mutex::new(State { upstreams, cursor: 0 })) }
     }
 
-    /// Passo 5: seleção e reserva devem ser atômicas em relação a outras threads.
-    pub fn acquire(&self) -> Option<Lease> { 
-        todo!("Passo 5: selecionar upstream") 
+    pub fn acquire(&self) -> Option<Lease> {
+        let mut state = self.state.lock().unwrap();
+        let index = self.algorithm.select(&mut state)?;
+
+        let u = &mut state.upstreams[index];
+        u.active += 1;
+        let address = u.address;
+
+        Some(Lease {
+            state: Arc::clone(&self.state),
+            index,
+            address,
+        })
     }
 
     pub fn snapshot(&self) -> Vec<UpstreamState> {
@@ -64,9 +120,13 @@ pub struct Lease {
 }
 
 impl Lease { pub fn address(&self) -> SocketAddr { self.address } }
-impl Drop for Lease {
-    fn drop(&mut self) { 
-        /* TODO Passo 5: liberar a reserva inclusive em caminhos de erro. */ 
 
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let mut state = self.state.lock().unwrap();
+
+        let u = &mut state.upstreams[self.index];
+
+        u.active -= 1;
     }
 }
