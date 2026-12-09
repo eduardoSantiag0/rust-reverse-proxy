@@ -1,21 +1,18 @@
 use crate::{
-    config::{Config, Mode},
-    http::{self, BodyKind, Header, HttpError},
-    pool::ThreadPool,
-    tcp,
+    config::{Config, Mode}, health, http::{self, BodyKind, Header, HttpError}, pool::ThreadPool, tcp,
 };
 use std::{
-    io::{self, BufReader, Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
-    sync::Arc,
+    io::{self, BufReader, Read, Write}, net::{SocketAddr, TcpListener, TcpStream}, sync::{Arc, atomic::AtomicBool},
 };
 use crate::balance::Balancer;
 
 pub fn serve(listener: TcpListener, config: Config) -> io::Result<()> {
-    
-    let upstream = config.upstreams.first().copied().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "nenhum upstream configurado")
-    })?;
+    if config.upstreams.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "nenhum upstream configurado",
+        ));
+    }
 
     if config.workers == 0 {
         return Err(io::Error::new(
@@ -23,10 +20,23 @@ pub fn serve(listener: TcpListener, config: Config) -> io::Result<()> {
             "configure pelo menos um worker",
         ));
     }
-    let pool = ThreadPool::new(config.workers, config.queue_capacity);
-    let config = Arc::new(config);
-    let balancer = Arc::new(Balancer::new(config.algorithm, config.upstreams.clone()));
 
+    let pool = ThreadPool::new(config.workers, config.queue_capacity);
+
+    let balancer = Balancer::new(
+        config.algorithm,
+        config.upstreams.clone(),
+    );
+
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let _health_thread = health::start(
+        balancer.clone(),
+        config.clone(),
+        Arc::clone(&stop),
+    );
+
+    let config = Arc::new(config);
 
     loop {
         let (client, address) = match listener.accept() {
@@ -35,11 +45,9 @@ pub fn serve(listener: TcpListener, config: Config) -> io::Result<()> {
         };
 
         let config = Arc::clone(&config);
-        let balancer = Arc::clone(&balancer);
-
+        let balancer = balancer.clone();
 
         let job = Box::new(move || {
-
             let Some(lease) = balancer.acquire() else {
                 eprintln!("Nenhum upstream saudável disponível para ({address})");
                 return;
@@ -50,18 +58,21 @@ pub fn serve(listener: TcpListener, config: Config) -> io::Result<()> {
             let result = match config.mode {
                 Mode::Http => forward_http(client, upstream, &config),
                 Mode::Tcp => {
-                    TcpStream::connect(upstream).and_then(|server| tcp::relay(client, server))
+                    TcpStream::connect(upstream)
+                        .and_then(|server| tcp::relay(client, server))
                 }
             };
+
             if let Err(err) = result {
                 eprintln!("Erro no proxy ({address}): {err}");
             }
         });
+
         drop(pool.try_execute(job));
     }
 }
 
-/// Encaminha uma requisição HTTP e sua resposta em conexões de uso único.
+
 pub fn forward_http(
     mut client: TcpStream,
     upstream: SocketAddr,
@@ -93,7 +104,7 @@ pub fn forward_http(
     }
 
     prepare_headers(&mut request.headers, "HTTP/1.1", request.body, false);
-    // Host já foi validado (presente e único) por read_request_head.
+    
     request
         .headers
         .retain(|header| !has_name(header, "forwarded") && !has_name(header, "x-forwarded-for"));

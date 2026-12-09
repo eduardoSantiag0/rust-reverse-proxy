@@ -1,11 +1,51 @@
-use crate::{balance::Balancer, config::Config};
-use std::{net::SocketAddr, sync::{Arc, atomic::AtomicBool}, thread::JoinHandle};
+use crate::{balance::Balancer, config::Config, http};
+use std::{
+    io::{BufReader, Write},
+    net::{SocketAddr, TcpStream},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::Duration,
+};
 
-/// Passo 6: GET de saúde com timeouts; 2xx é sucesso.
-pub fn probe(_address: SocketAddr, _config: &Config) -> bool { todo!("Passo 6: health probe") }
+pub fn probe(address: SocketAddr, config: &Config) -> bool {
 
-/// Passo 6: ciclo periódico independente dos workers HTTP.
-/// A flag stop permite terminar o ciclo nos testes e no encerramento do programa.
-pub fn start(_balancer: Balancer, _config: Config, _stop: Arc<AtomicBool>) -> JoinHandle<()> {
-    todo!("Passo 6: active health checking")
+    let connect_timeout = Duration::from_millis(500);
+    let path = "/health"; 
+
+    let Ok(mut stream) = TcpStream::connect_timeout(&address, connect_timeout) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(connect_timeout));
+    let _ = stream.set_write_timeout(Some(connect_timeout));
+
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+
+    let mut reader = BufReader::new(stream);
+    match http::read_response_head(&mut reader, "GET", &config.limits) {
+        Ok(res) => (200..300).contains(&res.status),
+        Err(_) => false,
+    }
+}
+
+pub fn start(balancer: Balancer, config: Config, stop: Arc<AtomicBool>) -> JoinHandle<()> {
+    let interval = Duration::from_secs(5);
+    let threshold = 3;
+
+    thread::spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+            for upstream in balancer.snapshot() {
+                let ok = probe(upstream.address, &config);
+                balancer.record_probe(upstream.address, ok, threshold);
+            }
+            thread::sleep(interval);
+        }
+    })
 }

@@ -95,6 +95,8 @@ impl Balancer {
         u.active += 1;
         let address = u.address;
 
+        // self.record_probe(address, success, threshold);
+
         Some(Lease {
             state: Arc::clone(&self.state),
             index,
@@ -107,8 +109,20 @@ impl Balancer {
     }
 
     /// Passo 6: falhas consecutivas e recuperação.
-    pub fn record_probe(&self, _address: SocketAddr, _success: bool, _threshold: usize) {
-        todo!("Passo 6: atualizar estado de saúde")
+    pub fn record_probe(&self, address: SocketAddr, success: bool, threshold: usize) {
+        let mut state = self.state.lock().unwrap();
+        
+        if let Some(upstream) = state.upstreams.iter_mut().find(|u| u.address == address) {
+            if success {
+                upstream.consecutive_failures = 0;
+                upstream.healthy = true;
+            } else {
+                upstream.consecutive_failures += 1;
+                if upstream.consecutive_failures >= threshold {
+                    upstream.healthy = false;
+                }
+            }
+        }
     }
 }
 
