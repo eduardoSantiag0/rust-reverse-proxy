@@ -21,6 +21,8 @@ pub struct Config {
     pub connect_timeout: Duration,
     pub read_timeout: Duration,
     pub write_timeout: Duration,
+    pub max_idle_per_upstream: usize,
+    pub upstream_idle_timeout: Duration,
     pub limits: Limits,
 }
 
@@ -42,6 +44,8 @@ impl Default for Config {
             connect_timeout: Duration::from_secs(2),
             read_timeout: Duration::from_secs(10),
             write_timeout: Duration::from_secs(10),
+            max_idle_per_upstream: 8,
+            upstream_idle_timeout: Duration::from_secs(30),
 
             limits: Limits::default(),
         }
@@ -155,6 +159,18 @@ impl Config {
                     );
                 }
 
+                "max_idle_per_upstream" => {
+                    config.max_idle_per_upstream = value
+                        .parse()
+                        .map_err(|_| "max_idle_per_upstream inválido")?;
+                }
+
+                "upstream_idle_timeout_ms" => {
+                    config.upstream_idle_timeout = Duration::from_millis(
+                        value.parse().map_err(|_| "upstream_idle_timeout_ms inválido")?,
+                    );
+                }
+
                 "max_header_bytes" => {
                     config.limits.max_header_bytes = value
                         .parse()
@@ -229,6 +245,10 @@ impl Config {
 
         if self.write_timeout.is_zero() {
             return Err("write_timeout inválido".to_owned());
+        }
+
+        if self.max_idle_per_upstream > 0 && self.upstream_idle_timeout.is_zero() {
+            return Err("upstream_idle_timeout inválido".to_owned());
         }
 
         // Limites HTTP

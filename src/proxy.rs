@@ -4,7 +4,7 @@ use crate::{
     health,
     http::{self, BodyKind, Header, HttpError},
     logging::{AccessLog, write_access_log},
-    pool::ThreadPool,
+    pool::{ConnectionPool, ThreadPool},
     tcp,
 };
 use std::{
@@ -30,6 +30,14 @@ pub fn serve(listener: TcpListener, config: Config) -> io::Result<()> {
     }
 
     let pool = ThreadPool::new(config.workers, config.queue_capacity);
+    let connections = if config.mode == Mode::Http && config.max_idle_per_upstream > 0 {
+        Some(ConnectionPool::new(
+            config.max_idle_per_upstream,
+            config.upstream_idle_timeout,
+        )?)
+    } else {
+        None
+    };
 
     let balancer = Balancer::new(
         config.algorithm,
@@ -54,6 +62,7 @@ pub fn serve(listener: TcpListener, config: Config) -> io::Result<()> {
 
         let config = Arc::clone(&config);
         let balancer = balancer.clone();
+        let connections = connections.clone();
 
         let job = Box::new(move || {
             let start = Instant::now();
@@ -73,7 +82,9 @@ pub fn serve(listener: TcpListener, config: Config) -> io::Result<()> {
             let upstream = lease.address();
 
             let result = match config.mode {
-                Mode::Http => forward_http(client, upstream, &config),
+                Mode::Http => {
+                    forward_http_with_pool(client, upstream, &config, connections.as_ref())
+                }
                 Mode::Tcp => {
                     let result = TcpStream::connect(upstream)
                         .and_then(|server| tcp::relay(client, server));
@@ -100,9 +111,18 @@ pub fn serve(listener: TcpListener, config: Config) -> io::Result<()> {
 }
 
 pub fn forward_http(
+    client: TcpStream,
+    upstream: SocketAddr,
+    config: &Config,
+) -> io::Result<()> {
+    forward_http_with_pool(client, upstream, config, None)
+}
+
+fn forward_http_with_pool(
     mut client: TcpStream,
     upstream: SocketAddr,
     config: &Config,
+    connections: Option<&ConnectionPool>,
 ) -> io::Result<()> {
     let start = Instant::now();
     let log = |method, target, status, bytes_sent, error| {
@@ -166,6 +186,9 @@ pub fn forward_http(
     }
 
     prepare_headers(&mut request.headers, "HTTP/1.1", request.body, false);
+    if connections.is_none() {
+        append_header(&mut request.headers, "Connection", "close");
+    }
 
     request.headers.retain(|header| {
         !has_name(header, "forwarded")
@@ -178,7 +201,16 @@ pub fn forward_http(
         peer.ip().to_string(),
     );
 
-    let mut server = match TcpStream::connect(upstream) {
+    let mut server = match connections.and_then(|pool| pool.take(upstream)).map_or_else(
+        || {
+            let stream = TcpStream::connect_timeout(&upstream, config.connect_timeout)?;
+            stream.set_read_timeout(Some(config.read_timeout))?;
+            stream.set_write_timeout(Some(config.write_timeout))?;
+            stream.set_nodelay(true)?;
+            Ok::<_, io::Error>(stream)
+        },
+        Ok,
+    ) {
         Ok(server) => server,
         Err(_) => return reject(&mut client, "502 Bad Gateway", "falha_comunicacao_upstream"),
     };
@@ -230,12 +262,20 @@ pub fn forward_http(
         response.status == 304
             || (request.method == "HEAD" && response.status != 204);
 
+    let reusable = response.version == "HTTP/1.1"
+        && matches!(response.body, BodyKind::None | BodyKind::Length(_))
+        && !response.headers.iter()
+            .filter(|header| has_name(header, "connection"))
+            .flat_map(|header| header.value.split(|&byte| byte == b','))
+            .any(|token| http::trim_ows(token).eq_ignore_ascii_case(b"close"));
+
     prepare_headers(
         &mut response.headers,
         &response.version,
         response.body,
         preserve_length,
     );
+    append_header(&mut response.headers, "Connection", "close");
 
     if let Err(err) = http::write_response_head(&mut client, &response) {
         log(method, target, None, 0, Some("falha_envio_resposta"));
@@ -269,6 +309,11 @@ pub fn forward_http(
         result.as_ref().copied().unwrap_or(0),
         result.as_ref().err().map(|_| "falha_transferencia_resposta"),
     );
+    if reusable && result.is_ok() && server.buffer().is_empty() {
+        if let Some(pool) = connections {
+            pool.put(upstream, server.into_inner());
+        }
+    }
     result.map(|_| ())
 }
 
@@ -317,8 +362,6 @@ fn prepare_headers(
         "Via",
         format!("{} redes-proxy", version.trim_start_matches("HTTP/")),
     );
-
-    append_header(headers, "Connection", "close");
 }
 
 fn has_name(header: &Header, name: &str) -> bool {

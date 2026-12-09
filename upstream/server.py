@@ -21,14 +21,21 @@ root.mkdir(parents=True, exist_ok=True)
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
+    disable_nagle_algorithm = True
     def respond(self, status, length, content_type='application/octet-stream'):
         self.send_response(status)
         self.send_header('Content-Length', str(length))
         self.send_header('Content-Type', content_type)
         self.send_header('X-Upstream-Id', args.id)
-        self.send_header('Connection', 'close')
+        # Erros de PUT e GET/HEAD com corpo podem deixar bytes de entrada pendentes.
+        if (self.command == 'PUT' and status >= 400
+                or self.command in ('GET', 'HEAD') and (
+                    self.headers.get('Transfer-Encoding')
+                    or self.headers.get_all('Content-Length', ['0']) != ['0'])):
+            self.close_connection = True
+        if self.close_connection:
+            self.send_header('Connection', 'close')
         self.end_headers()
-        self.close_connection = True
     def path_for_file(self):
         path = unquote(urlsplit(self.path).path)
         if not path.startswith('/files/'):
