@@ -44,6 +44,9 @@ pub fn start(balancer: Balancer, config: Config, stop: Arc<AtomicBool>) -> JoinH
             let start = Instant::now();
             let previous = balancer.snapshot();
             for upstream in &previous {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
                 let ok = probe(upstream.address, &config);
                 balancer.record_probe(upstream.address, ok, threshold);
             }
@@ -60,7 +63,7 @@ pub fn start(balancer: Balancer, config: Config, stop: Arc<AtomicBool>) -> JoinH
                     });
                 }
             }
-            thread::sleep(interval);
+            thread::park_timeout(interval);
         }
     })
 }

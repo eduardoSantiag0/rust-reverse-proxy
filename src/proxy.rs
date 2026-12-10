@@ -10,11 +10,28 @@ use crate::{
 use std::{
     io::{self, BufReader, Write},
     net::{SocketAddr, TcpListener, TcpStream},
-    sync::{Arc, atomic::AtomicBool},
-    time::Instant,
+    sync::{Arc, atomic::{AtomicBool, Ordering}},
+    thread,
+    time::{Duration, Instant},
 };
 
 pub fn serve(listener: TcpListener, config: Config) -> io::Result<()> {
+    serve_inner(listener, config, None)
+}
+
+pub fn serve_until(
+    listener: TcpListener,
+    config: Config,
+    stop: &AtomicBool,
+) -> io::Result<()> {
+    serve_inner(listener, config, Some(stop))
+}
+
+fn serve_inner(
+    listener: TcpListener,
+    config: Config,
+    shutdown: Option<&AtomicBool>,
+) -> io::Result<()> {
     if config.upstreams.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -29,6 +46,10 @@ pub fn serve(listener: TcpListener, config: Config) -> io::Result<()> {
         ));
     }
 
+    let poll_shutdown = shutdown.is_some();
+    if poll_shutdown {
+        listener.set_nonblocking(true)?;
+    }
     let pool = ThreadPool::new(config.workers, config.queue_capacity);
     let connections = if config.mode == Mode::Http && config.max_idle_per_upstream > 0 {
         Some(ConnectionPool::new(
@@ -44,21 +65,38 @@ pub fn serve(listener: TcpListener, config: Config) -> io::Result<()> {
         config.upstreams.clone(),
     );
 
-    let stop = Arc::new(AtomicBool::new(false));
+    let health_stop = Arc::new(AtomicBool::new(false));
 
-    let _health_thread = health::start(
+    let health_thread = health::start(
         balancer.clone(),
         config.clone(),
-        Arc::clone(&stop),
+        Arc::clone(&health_stop),
     );
 
     let config = Arc::new(config);
 
-    loop {
+    let result = loop {
+        if shutdown.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+            break Ok(());
+        }
+
         let (client, address) = match listener.accept() {
+            Ok(connection) => connection,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            result => result?,
+            Err(err) if poll_shutdown && err.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            Err(err) => break Err(err),
         };
+        if shutdown.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+            break Ok(());
+        }
+        if poll_shutdown {
+            if let Err(err) = client.set_nonblocking(false) {
+                break Err(err);
+            }
+        }
 
         let config = Arc::clone(&config);
         let balancer = balancer.clone();
@@ -107,7 +145,14 @@ pub fn serve(listener: TcpListener, config: Config) -> io::Result<()> {
         });
 
         drop(pool.try_execute(job));
-    }
+    };
+
+    drop(listener);
+    health_stop.store(true, Ordering::Relaxed);
+    health_thread.thread().unpark();
+    drop(pool);
+    let _ = health_thread.join();
+    result
 }
 
 pub fn forward_http(

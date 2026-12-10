@@ -1,8 +1,12 @@
 cargo test --test test1
 
-python3 scripts/grade.py
+
+-- scripts
 
 docker compose up -d
+cargo run --release -- config proxy.conf
 
-DELAY_B_MS=50 DELAY_C_MS=150 docker compose up -d
+Com o proxy rodando na porta 8080, abra outro terminal na raiz do repositório e execute:
+
+bash scripts/test.sh
 

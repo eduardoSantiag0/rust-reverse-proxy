@@ -80,54 +80,6 @@ Os resultados e experimentos estão disponíveis em [results/](results/).
 
 ---
 
-# Atividades complementares
-
-As atividades a seguir são opcionais e poderão ser realizadas após a conclusão dos requisitos principais.
-
-## Diferencial A — Conexões persistentes e Connection Pooling
-
-Até o momento, uma nova conexão TCP pode estar sendo estabelecida para cada requisição encaminhada ao upstream.
-
-Entretanto, estabelecer uma conexão possui um custo.
-
-Implemente o reaproveitamento de conexões HTTP/1.1 persistentes entre o proxy e os upstreams.
-
-Para isso, desenvolva um mecanismo de gerenciamento de conexões disponíveis, ocupadas e expiradas.
-
-Considere que um servidor poderá encerrar uma conexão ociosa antes que o proxy tente reutilizá-la.
-
-Investigue também como identificar corretamente o término de uma mensagem HTTP sem depender do encerramento da conexão.
-
-Uma conexão somente deverá retornar ao pool quando estiver em condições de ser reutilizada com segurança.
-
-Estabeleça limites para a quantidade de conexões mantidas no pool e para o tempo durante o qual poderão permanecer ociosas.
-
-Compare o desempenho dessa implementação com a versão que estabelece uma nova conexão para cada requisição.
-
-Caso necessário, adapte o algoritmo Least Connections para distinguir conexões ocupadas de conexões ociosas.
-
-Em modo HTTP, o proxy mantém até `max_idle_per_upstream` conexões ociosas por endereço (padrão 8). O prazo de ociosidade é configurado por `upstream_idle_timeout_ms` (padrão 30000). Use `max_idle_per_upstream=0` para abrir uma conexão upstream por requisição.
-
-O pool reutiliza conexões HTTP/1.1 após respostas completas com tamanho conhecido ou sem corpo, desde que o upstream permita persistência. O proxy descarta conexões expiradas e verifica se o upstream já fechou o socket antes de reutilizá-lo. Se a conexão falhar durante a requisição, o proxy descarta o socket sem reenviar a requisição. O Least Connections conta as reservas em andamento e as conexões com clientes continuam sendo encerradas após cada resposta.
-
-Veja a [comparação em loopback](results/RELATORIO.md#diferencial-a--pool-de-conexões-http11).
-
-## Diferencial B — Chunked Transfer Encoding
-
-Nem sempre o servidor conhece antecipadamente o tamanho do conteúdo que irá produzir.
-
-Nesses casos, o HTTP/1.1 permite que o corpo de uma mensagem seja transmitido em fragmentos, utilizando o mecanismo de *chunked transfer encoding*.
-
-Implemente o suporte a esse mecanismo de acordo com a RFC 9112.
-
-Sua implementação deverá lidar com fragmentos recebidos parcialmente, extensões de chunks e trailers, respeitando os limites de recursos estabelecidos.
-
-Considere que o delimitador de um chunk, seu tamanho e seu conteúdo poderão ser recebidos em diferentes operações de leitura.
-
-A implementação deverá rejeitar mensagens que não respeitem o enquadramento esperado.
-
-Teste o encaminhamento de mensagens chunked sem armazenar integralmente seus corpos em memória.
-
 ## Diferencial C — Multiplexação de I/O
 
 Uma das limitações dos modelos baseados em threads bloqueantes é o custo associado ao gerenciamento de uma grande quantidade de conexões simultâneas.
@@ -190,40 +142,4 @@ Considere que múltiplas requisições de um mesmo cliente poderão ser processa
 
 Tenha cuidado para que o próprio mecanismo de limitação não provoque crescimento ilimitado no consumo de memória.
 
-## Diferencial F — Graceful Shutdown
 
-Ao receber um sinal de encerramento do sistema operacional, o proxy deverá parar de aceitar novas conexões, mas permitir que as operações em andamento sejam concluídas dentro de um limite de tempo configurável.
-
-Após esse período, os recursos restantes deverão ser liberados e o processo deverá ser encerrado.
-
-Investigue como coordenar o encerramento entre as diferentes threads ou componentes responsáveis pelo processamento das conexões.
-
-Considere também o encerramento das verificações periódicas de disponibilidade, das filas de trabalho e dos mecanismos de gerenciamento de conexões.
-
----
-
-# Entrega
-
-O projeto deverá ser entregue em um repositório Git, contendo:
-
-- Código-fonte da implementação;
-- Configuração do ambiente de testes e dos servidores de arquivos;
-- Testes unitários;
-- Testes de integração;
-- Scripts para execução dos experimentos;
-- Exemplo de configuração;
-- Resultados da avaliação experimental;
-- README.
-
-O README deverá descrever:
-
-- Como compilar e executar o projeto;
-- Arquitetura da implementação;
-- Protocolos e funcionalidades suportados;
-- Modelo de concorrência utilizado;
-- Algoritmos de balanceamento implementados;
-- Decisões técnicas e alternativas consideradas;
-- Problemas encontrados durante o desenvolvimento;
-- Resultados dos experimentos;
-- Limitações conhecidas;
-- Materiais e referências utilizados.
