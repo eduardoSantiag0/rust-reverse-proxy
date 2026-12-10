@@ -1,5 +1,7 @@
 # Rust Reverse Proxy & Load Balancer
 
+Projeto inspirado no [desafio técnico do PATOS UFSCar](https://github.com/patos-ufscar/psel)
+
 Reverse Proxy TCP/HTTP e Load Balancer implementado do zero em Rust, utilizando prioritariamente a biblioteca padrão da linguagem, sem frameworks de rede ou bibliotecas de parsing HTTP.
 
 O projeto explora conceitos de redes de computadores, programação concorrente, gerenciamento de conexões, distribuição de carga e tolerância a falhas.
