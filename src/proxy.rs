@@ -5,6 +5,7 @@ use crate::{
     http::{self, BodyKind, Header, HttpError},
     logging::{AccessLog, write_access_log},
     pool::{ConnectionPool, ThreadPool},
+    rate_limiter::RateLimiter,
     tcp,
 };
 use std::{
@@ -45,6 +46,18 @@ fn serve_inner(
             "configure pelo menos um worker",
         ));
     }
+
+    let rate_limiter = if config.mode == Mode::Http && config.rate_limit_capacity > 0 {
+        if config.rate_limit_refill_interval.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "rate_limit_refill_interval_ms deve ser maior que zero",
+            ));
+        }
+        Some(RateLimiter::new(config.rate_limit_capacity, config.rate_limit_refill_interval))
+    } else {
+        None
+    };
 
     let poll_shutdown = shutdown.is_some();
     if poll_shutdown {
@@ -101,6 +114,7 @@ fn serve_inner(
         let config = Arc::clone(&config);
         let balancer = balancer.clone();
         let connections = connections.clone();
+        let rate_limiter = rate_limiter.clone();
 
         let job = Box::new(move || {
             let start = Instant::now();
@@ -121,7 +135,9 @@ fn serve_inner(
 
             let result = match config.mode {
                 Mode::Http => {
-                    forward_http_with_pool(client, upstream, &config, connections.as_ref())
+                    forward_http_with_pool(
+                        client, upstream, &config, connections.as_ref(), rate_limiter.as_ref(),
+                    )
                 }
                 Mode::Tcp => {
                     let result = TcpStream::connect(upstream)
@@ -160,7 +176,7 @@ pub fn forward_http(
     upstream: SocketAddr,
     config: &Config,
 ) -> io::Result<()> {
-    forward_http_with_pool(client, upstream, config, None)
+    forward_http_with_pool(client, upstream, config, None, None)
 }
 
 fn forward_http_with_pool(
@@ -168,6 +184,7 @@ fn forward_http_with_pool(
     upstream: SocketAddr,
     config: &Config,
     connections: Option<&ConnectionPool>,
+    rate_limiter: Option<&RateLimiter>,
 ) -> io::Result<()> {
     let start = Instant::now();
     let log = |method, target, status, bytes_sent, error| {
@@ -221,6 +238,10 @@ fn forward_http_with_pool(
         log(method, target, code, 0, Some(error));
         result
     };
+
+    if rate_limiter.is_some_and(|limiter| !limiter.allow(peer.ip())) {
+        return reject(&mut client, "429 Too Many Requests", "limite_requisicoes");
+    }
 
     if request.method == "CONNECT" {
         return reject(&mut client, "501 Not Implemented", "metodo_nao_suportado");

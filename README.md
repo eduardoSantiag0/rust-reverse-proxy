@@ -10,14 +10,17 @@ O projeto explora conceitos de redes de computadores, programação concorrente,
 
 - Reverse Proxy TCP (L4) e HTTP/1.1 (L7).
 - Parser HTTP implementado do zero.
-- Thread Pool com fila de capacidade limitada.
+- Concorrência com Thread Pool e fila de capacidade limitada.
 - Load Balancing: Round Robin e Least Connections.
 - Active Health Checking e recuperação automática de upstreams.
-- Streaming de arquivos binários com buffers limitados.
-- Backpressure e gerenciamento de recursos.
-- Connection Pooling para conexões upstream.
-- Timeouts e tratamento de falhas.
-- Configuração externa e access logs.
+- Streaming de dados com buffers limitados.
+- Backpressure e gerenciamento de memória.
+- Conexões persistentes e Connection Pooling.
+- Timeouts, disponibilidade e tolerância a falhas.
+- Configuração externa, observabilidade e access logs.
+- Rate Limiting com Token Bucket
+- Graceful Shutdown.
+- Avaliação experimental de desempenho.
 
 ## Arquitetura
 
@@ -80,32 +83,6 @@ Os resultados e experimentos estão disponíveis em [results/](results/).
 
 ---
 
-## Diferencial C — Multiplexação de I/O
-
-Uma das limitações dos modelos baseados em threads bloqueantes é o custo associado ao gerenciamento de uma grande quantidade de conexões simultâneas.
-
-Implemente uma segunda versão do mecanismo de atendimento de conexões utilizando I/O não bloqueante e multiplexação de eventos.
-
-Em sistemas Linux, investigue a interface `epoll`.
-
-É permitido utilizar bibliotecas que forneçam acesso direto às funcionalidades do sistema operacional, como `libc` ou `rustix`, desde que a lógica de gerenciamento das conexões seja implementada por você.
-
-Sua implementação deverá preservar o estado individual de cada conexão, incluindo:
-
-- Bytes recebidos parcialmente;
-- Estado do parser HTTP;
-- Dados pendentes de envio;
-- Conexão correspondente ao upstream;
-- Timeouts.
-
-Considere que uma notificação de disponibilidade para leitura ou escrita não significa necessariamente que toda a operação desejada poderá ser concluída.
-
-Investigue também a diferença entre os modos de operação *level-triggered* e *edge-triggered*.
-
-Justifique o modo escolhido e explique como sua implementação trata operações que não podem ser concluídas imediatamente.
-
-Compare experimentalmente essa versão com a implementação baseada em threads.
-
 ## Diferencial D — Consistent Hashing e afinidade de arquivos
 
 Nos requisitos principais deste trabalho, permitimos que todos os servidores utilizassem um diretório de armazenamento compartilhado.
@@ -138,8 +115,17 @@ Clientes que excederem os limites estabelecidos deverão receber uma resposta `4
 
 Estabeleça uma política para identificar os clientes submetidos à limitação.
 
+O proxy HTTP identifica o cliente pelo IP da conexão TCP. Cada IP começa
+com um balde cheio de `rate_limit_capacity` tokens e recupera um token a
+cada `rate_limit_refill_interval_ms`. Cada requisição com cabeçalhos
+válidos consome um token. Quando o balde fica vazio, o proxy devolve
+`429 Too Many Requests`.
+
+O `proxy.conf` de exemplo permite uma rajada de 100 requisições por IP
+e repõe um token a cada 100 ms. Use `rate_limit_capacity=0` para
+desativar o limite, que é o padrão quando a chave está ausente.
+
+
 Considere que múltiplas requisições de um mesmo cliente poderão ser processadas simultaneamente por diferentes threads.
 
 Tenha cuidado para que o próprio mecanismo de limitação não provoque crescimento ilimitado no consumo de memória.
-
-

@@ -24,6 +24,8 @@ pub struct Config {
     pub max_idle_per_upstream: usize,
     pub upstream_idle_timeout: Duration,
     pub limits: Limits,
+    pub rate_limit_capacity: usize,
+    pub rate_limit_refill_interval: Duration,
 }
 
 impl Default for Config {
@@ -48,6 +50,8 @@ impl Default for Config {
             upstream_idle_timeout: Duration::from_secs(30),
 
             limits: Limits::default(),
+            rate_limit_capacity: 0,
+            rate_limit_refill_interval: Duration::from_millis(100),
         }
     }
 }
@@ -183,6 +187,17 @@ impl Config {
                         .map_err(|_| "max_body_bytes inválido")?;
                 }
 
+                "rate_limit_capacity" => {
+                    config.rate_limit_capacity = value.parse()
+                        .map_err(|_| "rate_limit_capacity inválido")?;
+                }
+
+                "rate_limit_refill_interval_ms" => {
+                    config.rate_limit_refill_interval = Duration::from_millis(
+                        value.parse().map_err(|_| "rate_limit_refill_interval_ms inválido")?,
+                    );
+                }
+
                 _ => return Err(format!("chave desconhecida: {key}")),
             }
         }
@@ -249,6 +264,12 @@ impl Config {
 
         if self.max_idle_per_upstream > 0 && self.upstream_idle_timeout.is_zero() {
             return Err("upstream_idle_timeout inválido".to_owned());
+        }
+
+        if self.mode == Mode::Http && self.rate_limit_capacity > 0
+            && self.rate_limit_refill_interval.is_zero()
+        {
+            return Err("rate_limit_refill_interval_ms deve ser maior que zero".to_owned());
         }
 
         // Limites HTTP
